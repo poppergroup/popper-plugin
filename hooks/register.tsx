@@ -209,11 +209,31 @@ export const register: Register = on => {
     return next(e)
   })
 
+  // An app that connects after the session started (the desktop app, a phone)
+  // gets the Popper colours then; the pane opened at the start is placed for it
+  // by the engine, where that app places panes.
+  on('session.attach', async ($, e, next) => {
+    const attached = await next(e)
+    if (e.surface !== 'terminal') {
+      try {
+        await $.theme.set(LOOK)
+      } catch (error) {
+        $.ui.log(`popper: theme not set: ${String(error)}`)
+      }
+    }
+    return attached
+  })
+
   on('command.run', { command: 'popper' }, async ($, e) => {
     const asked = (e.args ?? '').trim()
     if (!asked) {
-      await $.ui.open({ id: PANE, title: TITLE, focus: true })
-      return { text: 'Popper pane opened.', isTextDisplayOnly: true }
+      const opened = await $.ui.open({ id: PANE, title: TITLE, focus: true })
+      return {
+        text: opened.isPlaced
+          ? 'Popper pane opened.'
+          : `This app did not show the Popper pane (${opened.reason}). Pick a skill with /popper <skill>, for example /popper news.`,
+        isTextDisplayOnly: true,
+      }
     }
     const list = await read($, catalog)
     if (list.status !== 'ready') {
