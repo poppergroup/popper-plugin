@@ -112,6 +112,9 @@ test('the pane lists the public skill list, with no sign-in and no server tool',
     const ui = await $.ui.mount({ ...PANE, surface })
     expect((await ui.find({ type: 'Text', text: /major players/ }))?.text).toContain('The major players on a matter.')
     expect((await ui.find({ type: 'Text', text: /Pick skills/ }))?.text).toContain('next message')
+    // Icons where the surface draws SVG; a coloured dot in the terminal.
+    const icons = await ui.findAll({ type: 'Svg' })
+    expect(icons.length).toBe(surface === 'terminal' ? 0 : SKILLS.length)
     await ui.unmount()
   }
   expect(calls).toEqual([])
@@ -124,7 +127,8 @@ test('a press picks a skill above the prompt and sends nothing; its ✕ drops it
 
   const pane = await $.ui.mount({ ...PANE, surface: 'terminal' })
   await pane.press({ key: 'news' })
-  expect((await pane.find({ type: 'Button', key: 'news' }))?.text).toContain('✓ News')
+  expect((await pane.find({ type: 'Button', key: 'news' }))?.text).toContain('✓ Added')
+  expect((await pane.find({ type: 'Button', key: 'stakeholder-map' }))?.text).toContain('+ Add')
   await pane.unmount()
   expect(prompts).toHaveLength(0)
 

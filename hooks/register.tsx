@@ -1,7 +1,8 @@
 // Popper for Claude Code.
 //
 // - A "Popper" pane lists the research skills the Popper server publishes. A
-//   press picks a skill (or unpicks it): nothing is sent. The picks show as
+//   press picks a skill (or unpicks it): nothing is sent. Each skill has the
+//   research agent's icon for it (icons.ts). The picks show as
 //   chips above the prompt, each with a ✕ to drop it.
 // - When the person sends their next message, the mod loads the picked skills
 //   from the server in one `research_skills` call (with the person's sign-in;
@@ -22,6 +23,7 @@ import { atom, read, update } from 'claude-code'
 import type { EngineInterface, PromptOrigin, Register, ThemeSetArgs } from 'claude-code'
 
 import type { Catalog, Skill } from '../types'
+import { iconFor } from './icons'
 import { makeColors } from './make-colors.js'
 
 const SERVER_URL = 'https://congress-mcp.poppergroup.workers.dev'
@@ -35,6 +37,11 @@ const PANE = 'popper-skills'
 const TITLE = 'Popper'
 const ACCENT = '#7096cf' // Popper's steel blue
 const HOTKEYS = '123456789'
+// The pane's fills, from the research agent's catalog: a kind's band, a row under the pointer, a picked row.
+const BAND_BG = '#1c1c1f'
+const HOVER_BG = '#2a2a2e'
+const PICKED_BG = '#1b2331'
+const PICKED_HOVER = '#22304a'
 
 // Change a tag when its value's fields change: an earlier version's value is declined.
 const catalog = atom({ plugin: 'popper', key: 'catalog' } as const, { status: 'loading' } as Catalog, {
@@ -269,6 +276,9 @@ export const register: Register = on => {
     return next({ ...e, context: [...(e.context ?? []), failedContext(titles, reason)] })
   })
 
+  // The pane, after the research agent's catalog: a band per kind, then a row
+  // per skill with its icon, title, summary and an Add button. A picked row is
+  // lit in Popper's blue. The terminal draws no Svg: a coloured dot stands in.
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     const { Box, Text, Button } = $.ui.resolve(e)
     const list = await read($, catalog)
@@ -286,34 +296,66 @@ export const register: Register = on => {
     }
 
     const picks = await read($, picked)
+    const iconOf = (skill: Skill, isPicked: boolean) => {
+      const icon = iconFor(skill, isPicked)
+      if (e.surface === 'terminal') {
+        return <Text color={icon.color}>●</Text>
+      }
+      const { Svg } = $.ui.resolve(e)
+      return <Svg source={icon.source} alt={skill.kind === 'routine' ? 'Routine' : 'Data guide'} width={icon.width} height={icon.height} />
+    }
     const bands: [string, string, Skill[]][] = [
-      ['Routines', 'How to answer a question. Pick one.', list.skills.filter(s => s.kind === 'routine')],
-      ['Data', 'What Popper holds, and how to read it. Pick what you need.', list.skills.filter(s => s.kind === 'data')],
+      ['ROUTINES', 'How to answer a question · pick one', list.skills.filter(s => s.kind === 'routine')],
+      ['DATA', 'What Popper holds, and how to read it · pick any', list.skills.filter(s => s.kind === 'data')],
     ]
     let shown = 0
 
     return (
-      <Box flexDirection="column" gap={1}>
-        <Text dimColor>Pick skills, then type your question: they go with your next message.</Text>
+      <Box flexDirection="column" gap="sm">
+        <Box flexDirection="row" justifyContent="space-between" alignItems="center" gap={1}>
+          <Text dimColor>Pick skills, then type your question: they go with your next message.</Text>
+          {picks.length > 0 && (
+            <Button key="clear" label="Clear picks" dimColor onPress={() => void update($, picked, () => [])}>
+              Clear
+            </Button>
+          )}
+        </Box>
         {bands
           .filter(([, , skills]) => skills.length > 0)
           .map(([heading, about, skills]) => (
-            <Box key={heading} flexDirection="column">
-              <Text color={ACCENT} bold>
-                {heading} <Text dimColor>· {about}</Text>
-              </Text>
+            <Box key={`band-${heading}`} flexDirection="column">
+              <Box flexDirection="row" gap={1} paddingX="sm" paddingY="sm" backgroundColor={BAND_BG}>
+                <Text bold>{heading}</Text>
+                <Text dimColor>{about}</Text>
+              </Box>
               {skills.map(skill => {
                 const hotkey = HOTKEYS[shown++]
                 const isPicked = picks.includes(skill.name)
                 return (
-                  <Box key={skill.name} flexDirection="column">
+                  <Box
+                    key={`row-${skill.name}`}
+                    flexDirection="row"
+                    alignItems="center"
+                    gap={1}
+                    paddingX="sm"
+                    paddingY="sm"
+                    backgroundColor={isPicked ? PICKED_BG : undefined}
+                    hover={{ backgroundColor: isPicked ? PICKED_HOVER : HOVER_BG }}
+                  >
+                    {iconOf(skill, isPicked)}
+                    <Box flexDirection="column" flexGrow={1} flexShrink={1}>
+                      <Text bold color={isPicked ? ACCENT : undefined}>{skill.title}</Text>
+                      <Text dimColor>{skill.summary}</Text>
+                    </Box>
                     <Button
                       key={skill.name}
-                      label={isPicked ? `✓ ${skill.title}` : skill.title}
+                      label={isPicked ? `Remove ${skill.title}` : `Add ${skill.title}`}
                       hotkey={hotkey}
+                      variant={isPicked ? 'primary' : undefined}
                       onPress={() => void update($, picked, now => toggle(list.skills, now, skill.name))}
-                    />
-                    <Text dimColor>  {skill.summary}</Text>
+                    >
+                      {isPicked ? '✓ Added' : '+ Add'}
+                    </Button>
                   </Box>
                 )
               })}
@@ -324,7 +366,7 @@ export const register: Register = on => {
     )
   })
 
-  // The picks, above the prompt: what goes with the next message.
+  // The picks, above the prompt, each with its icon: what goes with the next message.
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
     const picks = await read($, picked)
     if (picks.length === 0 || e.props.hasSurvey) {
@@ -333,16 +375,27 @@ export const register: Register = on => {
     const { Box, Text, Button } = $.ui.resolve(e)
     const list = await read($, catalog)
     const skills = list.status === 'ready' ? list.skills : []
+    const iconOf = (name: string) => {
+      const skill = skills.find(one => one.name === name)
+      if (!skill || e.surface === 'terminal') return null
+      const icon = iconFor(skill)
+      const { Svg } = $.ui.resolve(e)
+      // Chip size: the tile at 18 px tall.
+      return <Svg source={icon.source} alt={skill.title} height={18} width={Math.round((icon.width * 18) / icon.height)} />
+    }
 
     return (
-      <Box flexDirection="row" flexWrap="wrap" gap={1}>
+      <Box flexDirection="row" flexWrap="wrap" alignItems="center" gap={1}>
         <Text color={ACCENT}>◆ Popper skills</Text>
         {picks.map(name => (
-          <Button
-            key={`unpick-${name}`}
-            label={`${titleOf(skills, name)} ✕`}
-            onPress={() => void update($, picked, now => now.filter(one => one !== name))}
-          />
+          <Box key={`chip-${name}`} flexDirection="row" alignItems="center" gap="xs">
+            {iconOf(name)}
+            <Button
+              key={`unpick-${name}`}
+              label={`${titleOf(skills, name)} ✕`}
+              onPress={() => void update($, picked, now => now.filter(one => one !== name))}
+            />
+          </Box>
         ))}
       </Box>
     )
