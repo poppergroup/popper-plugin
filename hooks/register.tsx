@@ -228,10 +228,10 @@ export const register: Register = on => {
     const asked = (e.args ?? '').trim()
     if (!asked) {
       const opened = await $.ui.open({ id: PANE, title: TITLE, focus: true })
+      // The pane showing is the answer; only a pane that did not show says why.
+      if (opened.isPlaced) return { isTextDisplayOnly: true }
       return {
-        text: opened.isPlaced
-          ? 'Popper pane opened.'
-          : `This app did not show the Popper pane (${opened.reason}). Pick a skill with /popper <skill>, for example /popper news.`,
+        text: `This app did not show the Popper pane (${opened.reason}). Pick a skill with /popper <skill>, for example /popper news.`,
         isTextDisplayOnly: true,
       }
     }
