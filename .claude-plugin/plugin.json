@@ -1,11 +1,12 @@
 {
   "name": "popper",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Popper for Claude Code: the Popper graph of Brazilian politics, its research skills one press away, and a Popper look.",
   "author": {
     "name": "Popper Group, LLC"
   },
   "homepage": "https://poppergroup.com",
+  "privacyPolicyUrl": "https://poppergroup.com/privacy",
   "repository": "https://github.com/poppergroup/popper-plugin",
   "license": "MIT",
   "types": "./types/index.d.ts"

@@ -2,7 +2,10 @@
   "mcpServers": {
     "popper": {
       "type": "http",
-      "url": "https://congress-mcp.poppergroup.workers.dev/mcp"
+      "url": "https://congress-mcp.poppergroup.workers.dev/mcp",
+      "headers": {
+        "X-Popper-Client": "claude-code-plugin"
+      }
     }
   }
 }

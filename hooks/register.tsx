@@ -1,38 +1,52 @@
 // Popper for Claude Code.
 //
-// - A "Popper" pane lists the research skills the Popper server publishes, as
-//   buttons. A press sends one message, as the person's own words, asking Claude
-//   to load that skill with the server's `research_skills` tool. The skill's
-//   text never ships in this plugin: the server returns the current version
-//   each time, so publishing a skill reaches everyone at once.
-// - `/popper` opens the pane; `/popper <skill>` loads a skill by name.
+// - A "Popper" pane lists the research skills the Popper server publishes. A
+//   press picks a skill (or unpicks it): nothing is sent. The picks show as
+//   chips above the prompt, each with a ✕ to drop it.
+// - When the person sends their next message, the mod loads the picked skills
+//   from the server in one `research_skills` call (with the person's sign-in;
+//   references shared by several skills come once) and hands the text to the
+//   model as hidden context of that message, then clears the picks it sent.
+//   The skill's text never ships in this plugin: the server returns the current
+//   version each time, so publishing a skill reaches everyone at once.
+// - The model is never offered `research_skills` (`tool.offer`), so it cannot
+//   load a skill nobody picked. The server lists that tool only to this
+//   plugin's connection, which says so in a header (.mcp.json).
+// - `/popper` opens the pane; `/popper <skill>` picks a skill by name.
 // - The terminal's welcome logo becomes a Popper header, and the status line
 //   carries a Popper mark. The desktop app gets the Popper colors.
 //
-// The skill list comes from the server's `skills_panel` tool (its structured
-// state's `catalog`, congress-mcp `panel.catalog`), called by this mod, never by
-// Claude: the model only ever reads that tool's one line of text.
+// The list comes from the server's public `GET /skills` (names and summaries,
+// no text), so the pane fills before the person has signed in.
 import { atom, read, update } from 'claude-code'
-import type { EngineInterface, Register, ThemeSetArgs } from 'claude-code'
+import type { EngineInterface, PromptOrigin, Register, ThemeSetArgs } from 'claude-code'
 
 import type { Catalog, Skill } from '../types'
 import { makeColors } from './make-colors.js'
 
-// The server's key in this plugin's .mcp.json; `$.mcp.connect` answers with the
-// name the session runs it under (`plugin:popper:popper`, or the person's own
-// connector's name when that points at the same URL).
+const SERVER_URL = 'https://congress-mcp.poppergroup.workers.dev'
+export const SKILLS_URL = `${SERVER_URL}/skills`
+// The server's key in this plugin's .mcp.json, and the name Claude Code runs it
+// under: `plugin:<plugin>:<key>`.
 const SERVER_KEY = 'popper'
+export const PLUGIN_SERVER = 'plugin:popper:popper'
+const SKILL_TOOL = 'research_skills'
 const PANE = 'popper-skills'
 const TITLE = 'Popper'
-const ACCENT = '#7096cf' // popper-web's steel blue (`--pal-accent`)
+const ACCENT = '#7096cf' // Popper's steel blue
 const HOTKEYS = '123456789'
 
-// Change the tag when Catalog's fields change: an earlier version's value is declined.
+// Change a tag when its value's fields change: an earlier version's value is declined.
 const catalog = atom({ plugin: 'popper', key: 'catalog' } as const, { status: 'loading' } as Catalog, {
-  shape: 'catalog-1',
+  shape: 'catalog-2',
 })
+const picked = atom({ plugin: 'popper', key: 'picked' } as const, [] as string[], { shape: 'picked-1' })
 
-// popper-web's dark palette (`src/styling/tokens.css`): the app is dark only.
+// Picks being sent with a message right now: a second message sent meanwhile
+// does not carry them again.
+const sending = new Set<string>()
+
+// Popper's dark palette: the app is dark only.
 const { theme } = makeColors({
   label: 'Popper',
   only: 'dark',
@@ -53,27 +67,32 @@ const { theme } = makeColors({
 })
 const LOOK: ThemeSetArgs = { colors: theme }
 
-/** The message a press sends: the person's own request to load one skill. */
-export function loadMessage(skill: Pick<Skill, 'name' | 'title'>): string {
-  return (
-    `Load the Popper research skill "${skill.name}" (${skill.title}) with the research_skills tool. ` +
-    'I picked it in the Popper pane; once it is loaded, wait for my request.'
-  )
+/**
+ * Whether a tool the model would be offered is Popper's skill tool, under any
+ * name its server runs as (`mcp__<server>__research_skills`, the server's name
+ * with other characters as `_`): the plugin's, or a Popper connector's.
+ */
+export function isSkillTool(tool: string): boolean {
+  const match = /^mcp__(.+)__research_skills$/.exec(tool)
+  return match !== null && /popper/i.test(match[1] ?? '')
 }
 
-/** The skills of a `skills_panel` result, or why there are none. */
-export function readCatalog(result: { isError: boolean; content: readonly unknown[]; structuredContent?: unknown }): Catalog {
-  if (result.isError) {
-    return { status: 'error', message: textOf(result.content) || 'The Popper server refused the call.' }
+/** The skills a `GET /skills` answer lists, or why there are none. */
+export function readCatalog(status: number, body: string): Catalog {
+  let data: { skills?: unknown; error?: unknown } | undefined
+  try {
+    data = JSON.parse(body)
+  } catch {
+    data = undefined
   }
-  const list = catalogOf(result.structuredContent) ?? result.content.map(jsonOf).map(catalogOf).find(Boolean)
-  if (!Array.isArray(list)) {
-    return {
-      status: 'error',
-      message: `The Popper server sent no skill list. It may need an update. (${describe(result)})`,
-    }
+  if (status !== 200) {
+    const why = typeof data?.error === 'string' ? data.error : `It answered ${status}.`
+    return { status: 'error', message: `The Popper server could not list the skills. ${why}` }
   }
-  const skills = (list as (Partial<Record<keyof Skill, unknown>> | null)[]).filter(
+  if (!Array.isArray(data?.skills)) {
+    return { status: 'error', message: 'The Popper server sent no skill list. The plugin may need an update.' }
+  }
+  const skills = (data.skills as (Partial<Record<keyof Skill, unknown>> | null)[]).filter(
     (one): one is Skill =>
       typeof one === 'object' && one !== null &&
       typeof one.name === 'string' && typeof one.title === 'string' &&
@@ -82,69 +101,91 @@ export function readCatalog(result: { isError: boolean; content: readonly unknow
   return { status: 'ready', skills }
 }
 
-/** `state.catalog` of the panel, wherever the engine handed it over. */
-function catalogOf(panel: unknown): unknown[] | undefined {
-  const list = (panel as { state?: { catalog?: unknown } } | undefined)?.state?.catalog
-  return Array.isArray(list) ? list : undefined
-}
-
-/** A text block's JSON: an engine may hand the structured result over as text. */
-function jsonOf(block: unknown): unknown {
-  if (typeof block !== 'object' || block === null || !('text' in block)) return undefined
-  try {
-    return JSON.parse(String(block.text))
-  } catch {
-    return undefined
-  }
-}
-
-/** What a result without a list held, for the error line. */
-function describe(result: { content: readonly unknown[]; structuredContent?: unknown }): string {
-  const structured = result.structuredContent === undefined
-    ? 'no structured content'
-    : `structured content with ${Object.keys(result.structuredContent as object).join(', ') || 'no keys'}`
-  const text = textOf(result.content).slice(0, 60)
-  return `Received ${structured}; text "${text}"`
-}
-
-function textOf(content: readonly unknown[]): string {
-  return content
-    .map(block => (typeof block === 'object' && block !== null && 'text' in block ? String(block.text) : ''))
-    .filter(Boolean)
-    .join(' ')
-}
-
 async function loadCatalog($: EngineInterface): Promise<void> {
   await update($, catalog, () => ({ status: 'loading' }))
   let next: Catalog
   try {
-    // Ask for the name the session runs the server under: when the person's
-    // claude.ai connector points at the same URL, the session runs it once,
-    // under the connector's name, and the plugin's own name never connects.
-    const server = await $.mcp.connect(SERVER_KEY)
-    if (!server.isConnected) {
-      throw new Error(server.message)
-    }
-    next = readCatalog(await $.mcp.call(server.server, 'skills_panel', {}))
+    const response = await $.http.fetch(SKILLS_URL)
+    next = readCatalog(response.status, response.text)
   } catch (error) {
-    next = {
-      status: 'error',
-      message: `Popper is not connected yet (${String(error)}). Sign in with /mcp, then press Retry.`,
-    }
+    next = { status: 'error', message: `The Popper server could not be reached (${String(error)}). Press Retry.` }
   }
   await update($, catalog, () => next)
 }
 
-function find(skills: Skill[], asked: string): Skill | undefined {
+/** The picks after a press on `name`: on, or off again. A routine replaces any other routine. */
+export function toggle(skills: readonly Skill[], picks: readonly string[], name: string): string[] {
+  if (picks.includes(name)) return picks.filter(one => one !== name)
+  const skill = skills.find(one => one.name === name)
+  if (!skill) return [...picks]
+  const routines = new Set(skills.filter(one => one.kind === 'routine').map(one => one.name))
+  const kept = skill.kind === 'routine' ? picks.filter(one => !routines.has(one)) : picks
+  return [...kept, name]
+}
+
+function find(skills: readonly Skill[], asked: string): Skill | undefined {
   const wanted = asked.trim().toLowerCase()
   return skills.find(s => s.name === wanted || s.title.toLowerCase() === wanted)
+}
+
+function titleOf(skills: readonly Skill[], name: string): string {
+  return skills.find(s => s.name === name)?.title ?? name
+}
+
+/** What the model reads beside the message for picked skills that did not load. */
+export function failedContext(titles: readonly string[], reason: string): string {
+  const named = titles.map(title => `"${title}"`).join(', ')
+  return (
+    `The user picked the Popper research skill(s) ${named} for this message, but they could not be loaded ` +
+    `(${reason}). Tell the user first, so they can pick them again; do not guess what they say.`
+  )
+}
+
+function textsOf(content: readonly unknown[]): string[] {
+  return content
+    .map(block => (typeof block === 'object' && block !== null && 'text' in block ? String(block.text) : ''))
+    .filter(Boolean)
+}
+
+type Loaded = { blocks: string[]; error?: undefined } | { blocks?: undefined; error: string }
+
+/** The picked skills' text, in the server's blocks (one context entry each), or why not. */
+async function loadSkills($: EngineInterface, names: readonly string[]): Promise<Loaded> {
+  const server = await $.mcp.connect(SERVER_KEY)
+  if (!server.isConnected) {
+    return { error: server.reason === 'auth' ? `${server.message} Sign in with /mcp.` : server.message }
+  }
+  if (server.server !== PLUGIN_SERVER) {
+    // The same server already runs under another connection, which does not
+    // carry the plugin's header, so the server will not serve skills on it.
+    return {
+      error:
+        `Claude Code runs Popper as "${server.server}" instead of the plugin's own connection. Remove that ` +
+        'connection (in /mcp, or claude.ai → Settings → Connectors), then restart Claude Code.',
+    }
+  }
+  const result = await $.mcp.call(server.server, SKILL_TOOL, { skills: [...names] })
+  const blocks = textsOf(result.content)
+  if (result.isError || blocks.length === 0) {
+    return { error: blocks.join(' ') || 'the Popper server sent no text' }
+  }
+  return { blocks }
+}
+
+/**
+ * A message a person sent: typed here (the terminal's `composer`; the VS Code
+ * and desktop apps may stamp `sdk` or leave it `unclassified`), through Remote
+ * Control, or from Slack. Not a plugin's, a notification or another session's.
+ */
+function isPersons(origin: PromptOrigin): boolean {
+  return ['composer', 'bridge', 'sdk', 'unclassified', 'slack-ping'].includes(origin.kind)
 }
 
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     await $.command.register({
       name: 'popper',
-      description: 'Open the Popper research skills, or load one: /popper <skill>',
+      description: 'Open the Popper research skills, or pick one for your next message: /popper <skill>',
       argumentHint: '[skill]',
     })
     try {
@@ -152,6 +193,8 @@ export const register: Register = on => {
     } catch (error) {
       $.ui.log(`popper: theme not set: ${String(error)}`)
     }
+    // Ask again which tools the model is offered: a mod loaded mid-session is not asked otherwise.
+    void $.ui.invalidate('tool.offer')
     // In the background: the first prompt never waits on the server.
     $.clock.after(0, () => void loadCatalog($))
     void $.ui.open({ id: PANE, title: TITLE })
@@ -166,13 +209,64 @@ export const register: Register = on => {
       return { text: 'Popper pane opened.', isTextDisplayOnly: true }
     }
     const list = await read($, catalog)
-    const skill = list.status === 'ready' ? find(list.skills, asked) : undefined
+    if (list.status !== 'ready') {
+      const why = list.status === 'error' ? ` ${list.message}` : ''
+      return { text: `The Popper skill list has not loaded yet.${why}`, isTextDisplayOnly: true }
+    }
+    const skill = find(list.skills, asked)
     if (!skill) {
       return { text: `No Popper skill named "${asked}". Type /popper to see them.`, isTextDisplayOnly: true }
     }
-    // Not from inside this hook: a submit here would wait on the turn the command holds.
-    $.clock.after(0, () => void $.prompt.submit({ text: loadMessage(skill), asUser: true }))
-    return { text: `Loading the ${skill.title} skill.`, isTextDisplayOnly: true }
+    await update($, picked, picks => (picks.includes(skill.name) ? picks : toggle(list.skills, picks, skill.name)))
+    return { text: `Picked the ${skill.title} skill: it goes with your next message.`, isTextDisplayOnly: true }
+  })
+
+  // The model never sees the skill tool: only this mod calls it.
+  on('tool.offer', ($, e, next) =>
+    isSkillTool(e.tool) ? { isOffered: false, breakPromptCache: true } : next(e),
+  ).catch(($, e, next) => (isSkillTool(e.tool) ? { isOffered: false } : next(e)))
+
+  on('prompt.submit', async ($, e, next) => {
+    if (e.command || e.isMeta || !isPersons(e.origin)) {
+      return next(e)
+    }
+    const names = (await read($, picked)).filter(name => !sending.has(name))
+    if (names.length === 0) {
+      return next(e)
+    }
+    const list = await read($, catalog)
+    const titles = names.map(name => titleOf(list.status === 'ready' ? list.skills : [], name))
+    names.forEach(name => sending.add(name))
+    try {
+      const loaded = await loadSkills($, names)
+      const context = [...(e.context ?? [])]
+      if (loaded.error === undefined) {
+        context.push(...loaded.blocks)
+      } else {
+        context.push(failedContext(titles, loaded.error))
+        $.ui.toast(`Popper: ${titles.join(', ')} did not load. ${loaded.error}`)
+      }
+      const result = await next({ ...e, context })
+      // Sent skills are in the conversation now. One that failed, or a message
+      // that did not go, keeps its picks; picks changed meanwhile stand.
+      if (result.drop === undefined && loaded.error === undefined) {
+        await update($, picked, now => now.filter(name => !names.includes(name)))
+      }
+      return result
+    } finally {
+      names.forEach(name => sending.delete(name))
+    }
+  }).catch(async ($, e, next) => {
+    // The message still goes, and both the person and the model hear the picks did not come with it.
+    if (next.called) return next(e)
+    if (e.command || e.isMeta || !isPersons(e.origin)) return next(e)
+    const names = await read($, picked).catch(() => [] as string[])
+    if (names.length === 0) return next(e)
+    const list = await read($, catalog).catch(() => ({ status: 'loading' }) as Catalog)
+    const titles = names.map(name => titleOf(list.status === 'ready' ? list.skills : [], name))
+    const reason = `the Popper plugin failed: ${String(next.error)}`
+    $.ui.toast(`Popper: ${titles.join(', ')} did not load. ${reason}`)
+    return next({ ...e, context: [...(e.context ?? []), failedContext(titles, reason)] })
   })
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
@@ -191,15 +285,16 @@ export const register: Register = on => {
       )
     }
 
+    const picks = await read($, picked)
     const bands: [string, string, Skill[]][] = [
-      ['Routines', 'How to answer a question', list.skills.filter(s => s.kind === 'routine')],
-      ['Data', 'What Popper holds, and how to read it', list.skills.filter(s => s.kind === 'data')],
+      ['Routines', 'How to answer a question. Pick one.', list.skills.filter(s => s.kind === 'routine')],
+      ['Data', 'What Popper holds, and how to read it. Pick what you need.', list.skills.filter(s => s.kind === 'data')],
     ]
     let shown = 0
 
     return (
       <Box flexDirection="column" gap={1}>
-        <Text dimColor>Press a skill to load it into the chat, then ask your question.</Text>
+        <Text dimColor>Pick skills, then type your question: they go with your next message.</Text>
         {bands
           .filter(([, , skills]) => skills.length > 0)
           .map(([heading, about, skills]) => (
@@ -209,13 +304,14 @@ export const register: Register = on => {
               </Text>
               {skills.map(skill => {
                 const hotkey = HOTKEYS[shown++]
+                const isPicked = picks.includes(skill.name)
                 return (
                   <Box key={skill.name} flexDirection="column">
                     <Button
                       key={skill.name}
-                      label={skill.title}
+                      label={isPicked ? `✓ ${skill.title}` : skill.title}
                       hotkey={hotkey}
-                      onPress={() => void $.prompt.submit({ text: loadMessage(skill), asUser: true })}
+                      onPress={() => void update($, picked, now => toggle(list.skills, now, skill.name))}
                     />
                     <Text dimColor>  {skill.summary}</Text>
                   </Box>
@@ -224,6 +320,30 @@ export const register: Register = on => {
             </Box>
           ))}
         {list.skills.length === 0 && <Text dimColor>No skills are published yet.</Text>}
+      </Box>
+    )
+  })
+
+  // The picks, above the prompt: what goes with the next message.
+  on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
+    const picks = await read($, picked)
+    if (picks.length === 0 || e.props.hasSurvey) {
+      return next(e)
+    }
+    const { Box, Text, Button } = $.ui.resolve(e)
+    const list = await read($, catalog)
+    const skills = list.status === 'ready' ? list.skills : []
+
+    return (
+      <Box flexDirection="row" flexWrap="wrap" gap={1}>
+        <Text color={ACCENT}>◆ Popper skills</Text>
+        {picks.map(name => (
+          <Button
+            key={`unpick-${name}`}
+            label={`${titleOf(skills, name)} ✕`}
+            onPress={() => void update($, picked, now => now.filter(one => one !== name))}
+          />
+        ))}
       </Box>
     )
   })
@@ -250,14 +370,16 @@ export const register: Register = on => {
   on('ui.render', { component: 'StatusLine' }, async ($, e, next) => {
     const { Box, Text } = $.ui.resolve(e)
     const list = await read($, catalog)
+    const picks = await read($, picked)
     const count = list.status === 'ready' ? ` · ${list.skills.length} skills` : ''
+    const chosen = picks.length > 0 ? ` · ${picks.length} picked` : ''
     const beneath = await next(e)
 
     return (
       <Box flexDirection="column">
         <Text>
           <Text color={ACCENT}>◆ Popper</Text>
-          <Text dimColor>{count}</Text>
+          <Text dimColor>{count}{chosen}</Text>
         </Text>
         {beneath}
       </Box>
