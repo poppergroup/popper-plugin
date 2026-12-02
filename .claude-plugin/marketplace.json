@@ -1,0 +1,11 @@
+{
+  "name": "popper",
+  "owner": { "name": "Popper" },
+  "plugins": [
+    {
+      "name": "popper",
+      "source": "./",
+      "description": "Popper for Claude Code: the Popper graph of Brazilian politics, its research skills one press away, and a Popper look."
+    }
+  ]
+}
